@@ -1,0 +1,167 @@
+name: Export NBA player CSVs
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/nba-csv-export.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  export:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install dependencies
+        run: python -m pip install --disable-pip-version-check pandas numpy
+      - name: Build six CSV files
+        shell: bash
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          import zipfile
+          import numpy as np
+          import pandas as pd
+
+          REPO = "https://raw.githubusercontent.com/luo-qing-xin/hoop-insight/main/data/raw"
+          SEASONS = ("2023-24", "2024-25")
+          SEASON_TYPE = "Regular Season"
+          OUT = Path("nba_csvs")
+          OUT.mkdir(exist_ok=True)
+
+          PER_GAME_COLUMNS = [
+              "SEASON", "SEASON_TYPE", "PLAYER_ID", "PLAYER_NAME", "TEAM_ID",
+              "TEAM_ABBREVIATION", "AGE", "GP", "W", "L", "W_PCT", "MPG",
+              "FGM_PG", "FGA_PG", "FG_PCT", "FG3M_PG", "FG3A_PG", "FG3_PCT",
+              "FTM_PG", "FTA_PG", "FT_PCT", "OREB_PG", "DREB_PG", "REB_PG",
+              "AST_PG", "TOV_PG", "STL_PG", "BLK_PG", "BLKA_PG", "PF_PG",
+              "PFD_PG", "PTS_PG", "PLUS_MINUS_PG", "DD2_TOTAL", "TD3_TOTAL",
+          ]
+          PER_100_COLUMNS = [
+              "SEASON", "SEASON_TYPE", "PLAYER_ID", "PLAYER_NAME", "TEAM_ID",
+              "TEAM_ABBREVIATION", "AGE", "GP", "POSS", "MIN_PER_100_TEAM_POSS",
+              "FGM_PER_100", "FGA_PER_100", "FG_PCT", "FG3M_PER_100",
+              "FG3A_PER_100", "FG3_PCT", "FTM_PER_100", "FTA_PER_100", "FT_PCT",
+              "OREB_PER_100", "DREB_PER_100", "REB_PER_100", "AST_PER_100",
+              "TOV_PER_100", "STL_PER_100", "BLK_PER_100", "BLKA_PER_100",
+              "PF_PER_100", "PFD_PER_100", "PTS_PER_100", "PLUS_MINUS_PER_100",
+          ]
+          ADVANCED_COLUMNS = [
+              "SEASON", "SEASON_TYPE", "PLAYER_ID", "PLAYER_NAME", "TEAM_ID",
+              "TEAM_ABBREVIATION", "AGE", "GP", "MIN", "OFF_RATING", "DEF_RATING",
+              "NET_RATING", "AST_PCT", "AST_TO", "AST_RATIO", "OREB_PCT",
+              "DREB_PCT", "REB_PCT", "TM_TOV_PCT", "EFG_PCT", "TS_PCT", "USG_PCT",
+              "PACE", "PIE", "POSS",
+          ]
+          IDENTITY = ["PLAYER_ID", "PLAYER_NAME", "TEAM_ID", "TEAM_ABBREVIATION", "AGE", "GP"]
+          COUNTS = [
+              "FGM", "FGA", "FG3M", "FG3A", "FTM", "FTA", "OREB", "DREB", "REB",
+              "AST", "TOV", "STL", "BLK", "BLKA", "PF", "PFD", "PTS", "PLUS_MINUS",
+          ]
+          INTEGER_COLUMNS = {"PLAYER_ID", "TEAM_ID", "GP", "W", "L", "POSS", "DD2_TOTAL", "TD3_TOTAL"}
+
+          def raw_url(season, measure):
+              token = season.replace("-", "_")
+              return f"{REPO}/leaguedashplayerstats__measure_type_{measure}__season_{token}.csv"
+
+          def metadata(df, season):
+              result = df.copy()
+              result.insert(0, "SEASON_TYPE", SEASON_TYPE)
+              result.insert(0, "SEASON", season)
+              return result
+
+          def sort_players(df):
+              return df.sort_values(["PLAYER_NAME", "PLAYER_ID"], kind="stable").reset_index(drop=True)
+
+          def normalize_write(df, path):
+              out = df.copy()
+              for col in out.columns:
+                  if col in INTEGER_COLUMNS:
+                      out[col] = pd.to_numeric(out[col], errors="raise").astype("int64")
+                  elif col not in {"SEASON", "SEASON_TYPE", "PLAYER_NAME", "TEAM_ABBREVIATION"}:
+                      out[col] = pd.to_numeric(out[col], errors="coerce").astype("float64")
+              out.to_csv(path, index=False, encoding="utf-8", lineterminator="\n", float_format="%.6f")
+
+          generated = []
+          for season in SEASONS:
+              base = pd.read_csv(raw_url(season, "base"), encoding="utf-8-sig")
+              advanced = pd.read_csv(raw_url(season, "advanced"), encoding="utf-8-sig")
+
+              if base.empty or advanced.empty:
+                  raise RuntimeError(f"{season}: source table is empty")
+              if base["PLAYER_ID"].duplicated().any() or advanced["PLAYER_ID"].duplicated().any():
+                  raise RuntimeError(f"{season}: duplicate PLAYER_ID")
+              if set(base["PLAYER_ID"].astype(int)) != set(advanced["PLAYER_ID"].astype(int)):
+                  raise RuntimeError(f"{season}: Base/Advanced player sets differ")
+
+              # Per game from exact Base totals.
+              pg = base[IDENTITY + ["W", "L", "W_PCT"]].copy()
+              gp = pd.to_numeric(base["GP"], errors="coerce").replace(0, np.nan)
+              pg["MPG"] = pd.to_numeric(base["MIN"], errors="coerce") / gp
+              for stat in COUNTS:
+                  pg[f"{stat}_PG"] = pd.to_numeric(base[stat], errors="coerce") / gp
+              pg["FG_PCT"] = pd.to_numeric(base["FG_PCT"], errors="coerce")
+              pg["FG3_PCT"] = pd.to_numeric(base["FG3_PCT"], errors="coerce")
+              pg["FT_PCT"] = pd.to_numeric(base["FT_PCT"], errors="coerce")
+              pg["DD2_TOTAL"] = base["DD2"]
+              pg["TD3_TOTAL"] = base["TD3"]
+              pg = sort_players(metadata(pg, season)[PER_GAME_COLUMNS])
+
+              # Per 100 team possessions from exact Base totals and Advanced POSS.
+              joined = base[IDENTITY + ["MIN"] + COUNTS + ["FG_PCT", "FG3_PCT", "FT_PCT"]].merge(
+                  advanced[["PLAYER_ID", "POSS"]], on="PLAYER_ID", how="left", validate="one_to_one"
+              )
+              denom = pd.to_numeric(joined["POSS"], errors="coerce").replace(0, np.nan)
+              p100 = joined[IDENTITY + ["POSS"]].copy()
+              p100["MIN_PER_100_TEAM_POSS"] = pd.to_numeric(joined["MIN"], errors="coerce") * 100.0 / denom
+              for stat in COUNTS:
+                  p100[f"{stat}_PER_100"] = pd.to_numeric(joined[stat], errors="coerce") * 100.0 / denom
+              p100["FG_PCT"] = pd.to_numeric(joined["FG_PCT"], errors="coerce")
+              p100["FG3_PCT"] = pd.to_numeric(joined["FG3_PCT"], errors="coerce")
+              p100["FT_PCT"] = pd.to_numeric(joined["FT_PCT"], errors="coerce")
+              p100 = sort_players(metadata(p100, season)[PER_100_COLUMNS])
+
+              # Advanced rates from Advanced totals, with MIN matching the reference (MPG rounded to one decimal).
+              rates = [
+                  "OFF_RATING", "DEF_RATING", "NET_RATING", "AST_PCT", "AST_TO", "AST_RATIO",
+                  "OREB_PCT", "DREB_PCT", "REB_PCT", "TM_TOV_PCT", "EFG_PCT", "TS_PCT",
+                  "USG_PCT", "PACE", "PIE", "POSS",
+              ]
+              adv = advanced[IDENTITY + rates].copy()
+              minutes = base[["PLAYER_ID", "MIN", "GP"]].copy()
+              minutes["MIN"] = (
+                  pd.to_numeric(minutes["MIN"], errors="coerce") /
+                  pd.to_numeric(minutes["GP"], errors="coerce").replace(0, np.nan)
+              ).round(1)
+              adv = adv.merge(minutes[["PLAYER_ID", "MIN"]], on="PLAYER_ID", how="left", validate="one_to_one")
+              adv = sort_players(metadata(adv, season)[ADVANCED_COLUMNS])
+
+              files = [
+                  (pg, OUT / f"NBA_{season}_player_per_game.csv"),
+                  (p100, OUT / f"NBA_{season}_player_per_100_team_possessions.csv"),
+                  (adv, OUT / f"NBA_{season}_player_advanced.csv"),
+              ]
+              for frame, path in files:
+                  normalize_write(frame, path)
+                  generated.append(path)
+                  print(f"Wrote {len(frame)} rows: {path}")
+
+          with zipfile.ZipFile("NBA_2023-24_2024-25_player_stats.zip", "w", zipfile.ZIP_DEFLATED) as zf:
+              for path in generated:
+                  zf.write(path, arcname=path.name)
+          print("Created NBA_2023-24_2024-25_player_stats.zip")
+          PY
+      - name: Upload generated CSVs
+        uses: actions/upload-artifact@v4
+        with:
+          name: nba-player-season-csvs
+          path: |
+            nba_csvs/*.csv
+            NBA_2023-24_2024-25_player_stats.zip
+          if-no-files-found: error
+          retention-days: 1
