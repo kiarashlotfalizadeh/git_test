@@ -1,0 +1,88 @@
+name: NBA CSV Export
+on:
+  pull_request:
+    branches: [main]
+
+jobs:
+  export:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Generate six CSV files
+        shell: python
+        run: |
+          import csv, io, urllib.request, zipfile
+          from pathlib import Path
+
+          repo = 'https://raw.githubusercontent.com/luo-qing-xin/hoop-insight/main/data/raw'
+          seasons = ['2023-24','2024-25']
+          season_slug = {'2023-24':'2023_24','2024-25':'2024_25'}
+          outdir = Path('nba_csvs'); outdir.mkdir(exist_ok=True)
+
+          per_game_cols = ['SEASON','SEASON_TYPE','PLAYER_ID','PLAYER_NAME','TEAM_ID','TEAM_ABBREVIATION','AGE','GP','W','L','W_PCT','MPG','FGM_PG','FGA_PG','FG_PCT','FG3M_PG','FG3A_PG','FG3_PCT','FTM_PG','FTA_PG','FT_PCT','OREB_PG','DREB_PG','REB_PG','AST_PG','TOV_PG','STL_PG','BLK_PG','BLKA_PG','PF_PG','PFD_PG','PTS_PG','PLUS_MINUS_PG','DD2_TOTAL','TD3_TOTAL']
+          per100_cols = ['SEASON','SEASON_TYPE','PLAYER_ID','PLAYER_NAME','TEAM_ID','TEAM_ABBREVIATION','AGE','GP','POSS','MIN_PER_100_TEAM_POSS','FGM_PER_100','FGA_PER_100','FG_PCT','FG3M_PER_100','FG3A_PER_100','FG3_PCT','FTM_PER_100','FTA_PER_100','FT_PCT','OREB_PER_100','DREB_PER_100','REB_PER_100','AST_PER_100','TOV_PER_100','STL_PER_100','BLK_PER_100','BLKA_PER_100','PF_PER_100','PFD_PER_100','PTS_PER_100','PLUS_MINUS_PER_100']
+          adv_cols = ['SEASON','SEASON_TYPE','PLAYER_ID','PLAYER_NAME','TEAM_ID','TEAM_ABBREVIATION','AGE','GP','MIN','OFF_RATING','DEF_RATING','NET_RATING','AST_PCT','AST_TO','AST_RATIO','OREB_PCT','DREB_PCT','REB_PCT','TM_TOV_PCT','EFG_PCT','TS_PCT','USG_PCT','PACE','PIE','POSS']
+          count_stats = ['FGM','FGA','FG3M','FG3A','FTM','FTA','OREB','DREB','REB','AST','TOV','STL','BLK','BLKA','PF','PFD','PTS','PLUS_MINUS']
+
+          def fetch(url):
+            req = urllib.request.Request(url, headers={'User-Agent':'Mozilla/5.0'})
+            with urllib.request.urlopen(req, timeout=60) as r:
+              return r.read().decode('utf-8-sig')
+
+          def f(v):
+            try: return float(v)
+            except: return None
+          def fmt(v, integer=False):
+            if v is None: return ''
+            return str(int(round(v))) if integer else f'{v:.6f}'
+
+          for season in seasons:
+            slug = season_slug[season]
+            base_text = fetch(f'{repo}/leaguedashplayerstats__measure_type_base__season_{slug}.csv')
+            adv_text = fetch(f'{repo}/leaguedashplayerstats__measure_type_advanced__season_{slug}.csv')
+            base = list(csv.DictReader(io.StringIO(base_text)))
+            adv = list(csv.DictReader(io.StringIO(adv_text)))
+            adv_by_id = {r['PLAYER_ID']: r for r in adv}
+            base.sort(key=lambda r:(r['PLAYER_NAME'], int(r['PLAYER_ID'])))
+
+            pg_rows=[]; p100_rows=[]; a_rows=[]
+            for b in base:
+              a=adv_by_id[b['PLAYER_ID']]
+              gp=f(b['GP']); poss=f(a['POSS']); mins=f(b['MIN'])
+              common={'SEASON':season,'SEASON_TYPE':'Regular Season','PLAYER_ID':int(b['PLAYER_ID']),'PLAYER_NAME':b['PLAYER_NAME'],'TEAM_ID':int(b['TEAM_ID']),'TEAM_ABBREVIATION':b['TEAM_ABBREVIATION'],'AGE':f(b['AGE']),'GP':int(float(b['GP']))}
+              pg={**common,'W':int(float(b['W'])),'L':int(float(b['L'])),'W_PCT':f(b['W_PCT']),'MPG':mins/gp if gp else None,'FG_PCT':f(b['FG_PCT']),'FG3_PCT':f(b['FG3_PCT']),'FT_PCT':f(b['FT_PCT']),'DD2_TOTAL':int(float(b['DD2'])),'TD3_TOTAL':int(float(b['TD3']))}
+              for s in count_stats: pg[f'{s}_PG']=f(b[s])/gp if gp else None
+              pg_rows.append(pg)
+              p={**common,'POSS':int(float(a['POSS'])),'MIN_PER_100_TEAM_POSS':mins*100/poss if poss else None,'FG_PCT':f(b['FG_PCT']),'FG3_PCT':f(b['FG3_PCT']),'FT_PCT':f(b['FT_PCT'])}
+              for s in count_stats: p[f'{s}_PER_100']=f(b[s])*100/poss if poss else None
+              p100_rows.append(p)
+              ar={**common,'MIN':round(mins/gp,1) if gp else None}
+              for s in ['OFF_RATING','DEF_RATING','NET_RATING','AST_PCT','AST_TO','AST_RATIO','OREB_PCT','DREB_PCT','REB_PCT','TM_TOV_PCT','EFG_PCT','TS_PCT','USG_PCT','PACE','PIE']:
+                ar[s]=f(a[s])
+              ar['POSS']=int(float(a['POSS']))
+              a_rows.append(ar)
+
+            def write(path, cols, rows):
+              with open(path,'w',newline='',encoding='utf-8') as fh:
+                w=csv.writer(fh); w.writerow(cols)
+                for r in rows:
+                  vals=[]
+                  for c in cols:
+                    v=r.get(c)
+                    if c in {'SEASON','SEASON_TYPE','PLAYER_NAME','TEAM_ABBREVIATION'}: vals.append(v)
+                    elif c in {'PLAYER_ID','TEAM_ID','GP','W','L','POSS','DD2_TOTAL','TD3_TOTAL'}: vals.append(fmt(v,True))
+                    else: vals.append(fmt(v,False))
+                  w.writerow(vals)
+            write(outdir/f'NBA_{season}_player_per_game.csv',per_game_cols,pg_rows)
+            write(outdir/f'NBA_{season}_player_per_100_team_possessions.csv',per100_cols,p100_rows)
+            write(outdir/f'NBA_{season}_player_advanced.csv',adv_cols,a_rows)
+
+          with zipfile.ZipFile('nba_six_csvs.zip','w',zipfile.ZIP_DEFLATED) as z:
+            for p in sorted(outdir.glob('*.csv')): z.write(p,p.name)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nba-six-csvs
+          path: |
+            nba_csvs/*.csv
+            nba_six_csvs.zip
+          retention-days: 1
